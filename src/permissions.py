@@ -30,6 +30,9 @@ TOOL_RISK = {
     "run_shell": Risk.CONFIRM,
     "fetch_url": Risk.CONFIRM,
     "load_skill": Risk.SAFE,
+    "list_tasks": Risk.SAFE,
+    "schedule_task": Risk.CONFIRM,
+    "cancel_task": Risk.CONFIRM,
 }
 REMEMBERABLE = {"write_file"}
 
