@@ -5,6 +5,7 @@ import json
 from tools import get_schemas, execute
 from pathlib import Path
 from permissions import PermissionManager
+import contextvars
 from context import (
     truncate_tool_result,
     clear_old_tool_results,
@@ -37,12 +38,22 @@ class Session:
     一个会话 = 一份 messages + 一个权限管理器 + 上一次的token数
     """
 
-    def __init__(self, name, ask=None, persist=True):
+    def __init__(
+        self,
+        name,
+        ask=None,
+        persist=True,
+        tools=None,
+        system=None,
+        depth=0,
+    ):
         self.name = name
         self.persist = persist
+        self.tools = set(tools) if tools is not None else None
+        self.depth = depth
         saved = load_session(name) if persist else None
         self.messages = saved or [{"role": "system", "content": ""}]
-        self.messages[0] = {"role": "system", "content": build_system()}
+        self.messages[0] = {"role": "system", "content": system or build_system()}
         self.perms = PermissionManager(ask=ask)
         self.prompt_tokens = 0
 
@@ -50,12 +61,18 @@ class Session:
         if self.persist:
             save_session(self.name, self.messages)
 
+    def schemas(self):
+        all_ = get_schemas()
+        if self.tools is None:
+            return all_
+        return [s for s in all_ if s["function"]["name"] in self.tools]
+
 
 def build_system():
     return BASE_SYSTEM + skills.project_notes() + skills.skills_section()
 
 
-def handle_call(call, perms):
+def handle_call(call, perms, allowed=None):
     """
     [流程]：
         解析参数 -> 权限检查 -> 执行。
@@ -68,6 +85,8 @@ def handle_call(call, perms):
         永远返回字符串
     """
     name = call.function.name
+    if allowed is not None and name not in allowed:
+        return f"Error: 当前不能使用工具 {name}"
     try:
         args = json.loads(call.function.arguments or "{}")
     except json.JSONDecodeError:
@@ -78,15 +97,37 @@ def handle_call(call, perms):
     return execute(name, args)
 
 
+CURRENT = contextvars.ContextVar(
+    "current_run",
+    default=None,
+)
+
+
 def run(
     session: Session,
     user_input: str,
     client,
+    model=os.getenv("MODEL_NAME", "MODEL_NAME"),
     log=print,
+    max_steps=MAX_STEPS,
+) -> str:
+    token = CURRENT.set((session, client, model, log))
+    try:
+        return _loop(session, user_input, client, model, log, max_steps)
+    finally:
+        CURRENT.reset(token)
+
+
+def _loop(
+    session: Session,
+    user_input: str,
+    client,
+    log=print,
+    max_steps=MAX_STEPS,
 ) -> str:
     messages = session.messages
     messages.append({"role": "user", "content": user_input})
-    for _ in range(MAX_STEPS):
+    for _ in range(max_steps):
         # 用上一轮调用的真实token数，决定这一轮要不要处理
         if usage["prompt_tokens"] > HARD_LIMIT:
             messages[:] = compact(client, os.getenv("MODEL_NAME"), messages)
@@ -116,8 +157,8 @@ def run(
                     "tool_call_id": tool_call.id,
                 }
             )
-    log(f"\n[达到 {MAX_STEPS}] 步骤上限，已经自动停止")
-    return f"\n[达到 {MAX_STEPS}] 步骤上限，已经自动停止"
+    log(f"\n[达到 {max_steps}] 步骤上限，已经自动停止")
+    return f"\n[达到 {max_steps}] 步骤上限，已经自动停止"
 
 
 def make_client():
